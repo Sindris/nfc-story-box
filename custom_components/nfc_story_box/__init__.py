@@ -72,7 +72,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_websocket(hass)
 
     async def play_card(call: ServiceCall) -> None:
-        entry = get_entry(hass, call.data.get("entry_id"))
+        entry = get_entry(hass, call.data.get("entry_id"), strict=True)
         store, box = entry.runtime_data.store, entry.runtime_data.box
         want = str(call.data["card"]).strip()
         card = store.card_for_tag(want) or next(
@@ -89,23 +89,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             await box.async_play_card(card)
 
     async def stop(call: ServiceCall) -> None:
-        await get_entry(hass, call.data.get("entry_id")).runtime_data.box.async_stop_playback()
+        await get_entry(hass, call.data.get("entry_id"), strict=True).runtime_data.box.async_stop_playback()
 
     hass.services.async_register(
         DOMAIN, "play_card", play_card,
         schema=vol.Schema({vol.Required("card"): cv.string, vol.Optional("entry_id"): cv.string}),
     )
     async def restart(call: ServiceCall) -> None:
-        await get_entry(hass, call.data.get("entry_id")).runtime_data.box.async_restart_card()
+        await get_entry(hass, call.data.get("entry_id"), strict=True).runtime_data.box.async_restart_card()
 
     hass.services.async_register(DOMAIN, "restart", restart, schema=vol.Schema({vol.Optional("entry_id"): cv.string}))
     hass.services.async_register(DOMAIN, "stop", stop, schema=vol.Schema({vol.Optional("entry_id"): cv.string}))
 
     async def sleep_timer(call: ServiceCall) -> None:
-        await get_entry(hass, call.data.get("entry_id")).runtime_data.box.async_sleep_timer(call.data["minutes"])
+        await get_entry(hass, call.data.get("entry_id"), strict=True).runtime_data.box.async_sleep_timer(call.data["minutes"])
 
     async def set_speaker(call: ServiceCall) -> None:
-        await get_entry(hass, call.data.get("entry_id")).runtime_data.box.async_set_speaker(call.data.get("player"))
+        await get_entry(hass, call.data.get("entry_id"), strict=True).runtime_data.box.async_set_speaker(call.data.get("player"))
 
     hass.services.async_register(
         DOMAIN, "sleep_timer", sleep_timer,
@@ -115,7 +115,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         }),
     )
     async def weekly_summary(call: ServiceCall) -> None:
-        await get_entry(hass, call.data.get("entry_id")).runtime_data.box.async_send_summary()
+        await get_entry(hass, call.data.get("entry_id"), strict=True).runtime_data.box.async_send_summary()
 
     hass.services.async_register(
         DOMAIN, "weekly_summary", weekly_summary, schema=vol.Schema({vol.Optional("entry_id"): cv.string}),

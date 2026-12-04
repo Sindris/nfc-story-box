@@ -785,3 +785,64 @@ async def test_holding_play_pause_restarts_the_story(hass, reader, calls):
     await _scan(hass, reader, "89-4A-71-E6")
     await hass.services.async_call(DOMAIN, "restart", {}, blocking=True)
     assert calls["ma_play"][-1].data["media_id"] == "library://playlist/14"
+
+
+async def test_no_success_sound_when_the_speaker_is_unavailable(hass, reader, calls):
+    """The child must not hear "yes" when nothing is going to play."""
+    await _setup(hass, reader)
+    hass.states.async_set(PLAYER, "unavailable")
+    await _scan(hass, reader, "AA-BB")
+    assert [c.data["sound"] for c in calls["sound"]] == ["unknown"] and not calls["ma_play"]
+
+
+async def test_failed_playback_gives_the_unknown_sound(hass, reader, calls):
+    """Music Assistant refusing to play is logged and answered with the "unknown" sound."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    async def refuse(call):
+        raise HomeAssistantError("no such media")
+
+    await _setup(hass, reader)
+    hass.services.async_register("music_assistant", "play_media", refuse)
+    await _scan(hass, reader, "AA-BB")
+    assert [c.data["sound"] for c in calls["sound"]] == ["success", "unknown"]
+
+
+def _second_box(hass: HomeAssistant):
+    esp = MockConfigEntry(domain="esphome", title="other-reader", data={"device_name": "other-reader"})
+    esp.add_to_hass(hass)
+    other = dr.async_get(hass).async_get_or_create(
+        config_entry_id=esp.entry_id, identifiers={("esphome", "99:AA")}, name="other-reader"
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="Second box", unique_id=other.id,
+        data={"reader_device": other.id, "player": "media_player.other"},
+    )
+    entry.add_to_hass(hass)
+    return other, entry
+
+
+async def test_phone_scan_ignores_another_boxs_reader(hass, reader, calls):
+    await _setup(hass, reader, phone_scan=True)
+    other, _ = _second_box(hass)
+    hass.bus.async_fire("tag_scanned", {"tag_id": "AA-BB", "device_id": other.id})
+    await hass.async_block_till_done()
+    assert not calls["ma_play"] and not calls["sound"]
+    hass.bus.async_fire("tag_scanned", {"tag_id": "AA-BB", "device_id": "a-phone"})
+    await hass.async_block_till_done()
+    assert calls["ma_play"]
+
+
+async def test_actions_ask_which_box_when_there_are_several(hass, reader, calls):
+    from homeassistant.exceptions import ServiceValidationError
+
+    first = await _setup(hass, reader)
+    _, second = _second_box(hass)
+    hass.states.async_set("media_player.other", "idle", {"volume_level": 0.5})
+    await hass.config_entries.async_setup(second.entry_id)
+    await hass.async_block_till_done()
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "stop", {}, blocking=True)
+    assert err.value.translation_key == "which_box"
+    await hass.services.async_call(DOMAIN, "play_card", {"card": "Party Playlist", "entry_id": first.entry_id}, blocking=True)
+    assert calls["ma_play"][-1].data["entity_id"] == PLAYER

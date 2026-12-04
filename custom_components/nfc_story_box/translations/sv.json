@@ -230,6 +230,9 @@
     "not_set_up": {
       "message": "NFC Story Box är inte inställt."
     },
+    "which_box": {
+      "message": "Det finns flera NFC Story Box ({boxes}). Välj vilken med entry_id."
+    },
     "no_card": {
       "message": "Inget kort heter ”{card}”."
     }
