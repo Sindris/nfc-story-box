@@ -230,6 +230,9 @@
     "not_set_up": {
       "message": "NFC Story Box is not set up."
     },
+    "which_box": {
+      "message": "There are several NFC Story Boxes ({boxes}). Choose which one with entry_id."
+    },
     "no_card": {
       "message": "No card is called „{card}“."
     }

@@ -7,6 +7,7 @@ from datetime import datetime, time as dtime, timedelta
 import logging
 import random
 import time
+from collections.abc import Coroutine
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -351,6 +352,17 @@ class StoryBox:
     def _updated(self) -> None:
         async_dispatcher_send(self.hass, SIGNAL_UPDATED.format(self.entry.entry_id))
 
+    @callback
+    def _run(self, job: Coroutine[Any, Any, Any], what: str) -> None:
+        """Start work from an event listener: tied to the config entry, and a failure is logged, not lost."""
+        self.entry.async_create_task(self.hass, self._guarded(job, what), f"{DOMAIN} {what}")
+
+    async def _guarded(self, job: Coroutine[Any, Any, Any], what: str) -> None:
+        try:
+            await job
+        except Exception:  # noqa: BLE001 - one failed press or scan must not stop the box
+            _LOGGER.exception("NFC Story Box: %s failed", what)
+
     def _current_card(self) -> dict[str, Any] | None:
         card_id = (self.current or {}).get("card_id")
         return self.store.card_by_id(card_id) if card_id else None
@@ -358,8 +370,7 @@ class StoryBox:
     # ---- triggers
     @callback
     def _on_tag(self, event: Event) -> None:
-        reader = self.conf.get(CONF_READER_DEVICE)
-        if reader and event.data.get("device_id") != reader and not self.conf.get(CONF_PHONE_SCAN, False):
+        if not self._accepts_scan_from(event.data.get("device_id")):
             return
         tag = norm_tag(event.data.get("tag_id"))
         if not tag:
@@ -376,7 +387,21 @@ class StoryBox:
         }
         self.hass.bus.async_fire(EVENT_CARD_SCANNED, {"entry_id": self.entry.entry_id, **self.last_scan})
         self._updated()
-        self.hass.async_create_task(self._handle_scan(card, blocked))
+        self._run(self._handle_scan(card, blocked), "card scan")
+
+    def _accepts_scan_from(self, device_id: str | None) -> bool:
+        """Scans from this box's reader count; with phone scanning on, also scans from phones and other devices,
+        but never from the reader of another NFC Story Box (that card is meant for the other box)."""
+        reader = self.conf.get(CONF_READER_DEVICE)
+        if not reader or device_id == reader:
+            return True
+        if not self.conf.get(CONF_PHONE_SCAN, False):
+            return False
+        return not device_id or device_id not in {
+            {**other.data, **other.options}.get(CONF_READER_DEVICE)
+            for other in self.hass.config_entries.async_entries(DOMAIN)
+            if other.entry_id != self.entry.entry_id
+        }
 
     def _blocked(self, card: dict[str, Any]) -> str | None:
         """Why a scanned card may not play now: 'limit' (today's listening is used up) or 'quiet' (stories only)."""
@@ -388,15 +413,34 @@ class StoryBox:
             return "quiet"
         return None
 
+    def _can_play(self, card: dict[str, Any]) -> bool:
+        """Whether a card has something to play and its speaker is there to play it."""
+        state = self.hass.states.get(self._target(card))
+        return bool(play_items(card)) and state is not None and state.state != STATE_UNAVAILABLE
+
     async def _handle_scan(self, card: dict[str, Any] | None, blocked: str | None) -> None:
+        """Answer a scan with a sound the child can trust: "success" only when the card can really start."""
         if card is None or blocked:
             await self._sound("unknown")
             return
-        await self._sound("success")
         if card.get("action"):
+            await self._sound("success")
             await self.async_run_action(card)
-        else:
-            await self.async_play_card(card, from_scan=True)
+            return
+        if not self._can_play(card):
+            await self.async_play_card(card, from_scan=True)  # logs why and raises the repair notice
+            await self._sound("unknown")
+            return
+        # the beep and the start of playback run side by side, so the beep adds no wait
+        sound = self.hass.async_create_task(self._sound("success"), f"{DOMAIN} scan sound", eager_start=True)
+        try:
+            started = await self.async_play_card(card, from_scan=True)
+        except Exception:  # noqa: BLE001 - tell the child, and keep the details for the log
+            _LOGGER.exception("Card %s could not be played", card.get("name"))
+            started = False
+        await sound
+        if not started:
+            await self._sound("unknown")
 
     @callback
     def _on_button(self, event: Event[EventStateChangedData]) -> None:
@@ -406,7 +450,7 @@ class StoryBox:
         if old is None or old.state == STATE_UNAVAILABLE:
             return  # the box just (re)connected; not a press
         kind = new.attributes.get("event_type")
-        self.hass.async_create_task(self.async_button(kind))
+        self._run(self.async_button(kind), f"button {kind}")
 
     @callback
     def _on_presence(self, event: Event[EventStateChangedData]) -> None:
@@ -415,7 +459,7 @@ class StoryBox:
             return
         if old is None or new is None or old.state != "on" or new.state != "off":
             return
-        self.hass.async_create_task(self._pause_if_playing())
+        self._run(self._pause_if_playing(), "pause on lift")
 
     @callback
     def _on_player(self, event: Event[EventStateChangedData]) -> None:
@@ -434,7 +478,7 @@ class StoryBox:
                 self._updated()
             return
         if old is not None and old.state == STATE_PLAYING and new.state == STATE_PAUSED:
-            self.hass.async_create_task(self._capture())
+            self._run(self._capture(), "remember place")
         self._hold_volume(new)
 
     def _ended(self, old: Any) -> None:
@@ -457,9 +501,9 @@ class StoryBox:
             return
         limit = self.max_volume
         if level > limit + 0.004:
-            self.hass.async_create_task(self._call(
+            self._run(self._call(
                 "media_player", "volume_set", {"entity_id": state.entity_id, "volume_level": round(limit, 2)}, quiet=True,
-            ))
+            ), "hold volume")
 
     async def _on_tick(self, now: datetime) -> None:
         self._account()
@@ -553,8 +597,11 @@ class StoryBox:
         await self._call("media_player", "media_pause", {"entity_id": self.player}, quiet=True)
 
     # -- playing
-    async def async_play_card(self, card: dict[str, Any], *, from_scan: bool = False, from_start: bool = False) -> None:
-        """Play a card, or continue it if it is the same card and playback is paused."""
+    async def async_play_card(self, card: dict[str, Any], *, from_scan: bool = False, from_start: bool = False) -> bool:
+        """Play a card, or continue it if it is the same card and playback is paused.
+
+        Returns False when nothing could be started (no speaker, or nothing on the card).
+        """
         async with self._lock:
             player = self._target(card)
             await self._leave_groups(player)
@@ -571,7 +618,7 @@ class StoryBox:
                     severity=ir.IssueSeverity.WARNING, translation_key="speaker_unavailable",
                     translation_placeholders={"speaker": player},
                 )
-                return
+                return False
             ir.async_delete_issue(self.hass, DOMAIN, f"speaker_{self.entry.entry_id}")
             same = (
                 from_scan
@@ -582,7 +629,7 @@ class StoryBox:
                 and self.store.data.get("last_player") == player
             )
             if same and self._active and state.state == STATE_PLAYING:
-                return  # the same card went back on while it is still playing: leave it alone
+                return True  # the same card went back on while it is still playing: leave it alone
             if same and state.state == STATE_PAUSED:
                 await self._call("media_player", "media_play", {"entity_id": player})
                 self._active, self._active_player = True, player
@@ -592,7 +639,7 @@ class StoryBox:
                 items = play_items(card)
                 if not items:
                     _LOGGER.warning("Card %s has nothing to play", card.get("name"))
-                    return
+                    return False
                 # leave the previous card tidily: remember its place, and stop it if it is on another speaker
                 if not from_start:
                     await self._capture()
@@ -656,6 +703,7 @@ class StoryBox:
             self._watch(player)
             self._account()
             self._updated()
+            return True
 
     def _log_start(self, card: dict[str, Any], player: str) -> None:
         if not self.conf.get(CONF_RECORD_STATS, True) or not card.get("id"):

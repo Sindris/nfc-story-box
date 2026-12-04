@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.1
+
+Fixed
+- **The "success" beep only plays when the card can really start.** If the speaker is missing or unavailable, the
+  box now plays the "unknown" sound instead of beeping happily and then staying silent. If Music Assistant refuses to
+  play a card, the box also plays the "unknown" sound, and the error is logged.
+- The beep and the start of playback now run side by side, so scanning a card feels quicker.
+- Work started by scans, buttons and lifting a card now belongs to the integration: it finishes or stops cleanly when
+  the integration is reloaded, and a failure is logged with details instead of being lost.
+- With **phone scanning** on and more than one box, a card put on another box's reader no longer starts this box too.
+- With more than one box, the actions (`play_card`, `stop`, `restart`, `sleep_timer`, `set_speaker`,
+  `weekly_summary`) now need `entry_id` and say which boxes there are, instead of quietly using the first box.
+  With one box nothing changes.
+
 ## 2.3.0
 
 Added
