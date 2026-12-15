@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 
@@ -766,7 +766,8 @@ async def test_several_tags_start_the_same_card(hass, reader, calls):
     assert store.data["last_tag"] == "89-4A-71-E6"
 
 
-async def test_holding_play_pause_restarts_the_story(hass, reader, calls):
+async def test_holding_play_pause_restarts_the_story(hass, reader, calls, monkeypatch):
+    monkeypatch.setattr("custom_components.nfc_story_box.controller.SEEK_WAIT", 0.5)  # the speaker stays paused here
     entry = await _setup(hass, reader)
     await _scan(hass, reader, "AA-BB")
     hass.states.async_set(PLAYER, "playing", {"media_content_id": SERIES[1], "media_position": 120})
@@ -779,12 +780,47 @@ async def test_holding_play_pause_restarts_the_story(hass, reader, calls):
     hass.states.async_set("event.vordis_button", "2026-01-01T00:00:01", {"event_type": "restart"})
     await hass.async_block_till_done()
     assert len(calls["ma_play"]) == 2 and calls["ma_play"][-1].data["media_id"] == SERIES  # all books, from the first
-    assert not calls["seek"]
+    # Music Assistant would continue the book where it got to itself, so the box takes it back to 0
+    assert [c.data["seek_position"] for c in calls["seek"]] == [0]
     assert not entry.runtime_data.store.data["positions"]
-    # the service does the same
+    # the service does the same; music is not rewound (Music Assistant starts it from the top anyway)
     await _scan(hass, reader, "89-4A-71-E6")
+    calls["seek"].clear()
     await hass.services.async_call(DOMAIN, "restart", {}, blocking=True)
     assert calls["ma_play"][-1].data["media_id"] == "library://playlist/14"
+    assert not calls["seek"]
+
+
+async def test_restart_waits_for_the_new_queue_before_rewinding(hass, reader, calls):
+    """While the old place still plays, a jump to 0 would be lost when the new queue starts there again."""
+    queue = {"id": "old"}
+
+    async def get_queue(call):
+        return {PLAYER: {"items": 3, "current_index": 0, "elapsed_time": 600, "current_item": {"queue_item_id": queue["id"]}}}
+
+    async def play_media(call: ServiceCall):
+        # the call returns while Music Assistant is still loading the new queue: the old one plays a little longer
+        async def loaded():
+            await asyncio.sleep(0.3)
+            queue["id"] = "new"
+
+        hass.async_create_task(loaded())
+
+    seeks: list[str] = []
+
+    async def seek(call: ServiceCall):
+        seeks.append(queue["id"])
+
+    hass.services.async_register("music_assistant", "get_queue", get_queue, supports_response=SupportsResponse.ONLY)
+    hass.services.async_register("music_assistant", "play_media", play_media)
+    hass.services.async_register("media_player", "media_seek", seek)
+    await _setup(hass, reader)
+    await _scan(hass, reader, "AA-BB")
+    hass.states.async_set(PLAYER, "playing", {"media_content_id": SERIES[0]})
+    await hass.async_block_till_done()
+    calls["seek"].clear()
+    await hass.services.async_call(DOMAIN, "restart", {}, blocking=True)
+    assert seeks == ["new"]  # not the old queue, which is about to be replaced
 
 
 async def test_no_success_sound_when_the_speaker_is_unavailable(hass, reader, calls):

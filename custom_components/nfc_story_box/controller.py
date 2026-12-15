@@ -667,6 +667,10 @@ class StoryBox:
                     "media_player", "shuffle_set", {"entity_id": player, "shuffle": bool(card.get("shuffle"))}, quiet=True
                 )
                 await self._call("media_player", "repeat_set", {"entity_id": player, "repeat": "off"}, quiet=True)
+                # Music Assistant remembers how far into an audiobook or episode it got and starts there
+                # itself, so "from the start" has to take the speaker back to 0 once the new queue plays.
+                rewind = from_start and is_story(card)
+                before = await self._queue_item_id(player) if rewind else None
                 media = card.get("media")
                 if isinstance(media, dict) and media.get("media_content_id") and not card.get("media_id") and len(items) == 1:
                     await self._call("media_player", "play_media", {
@@ -691,6 +695,8 @@ class StoryBox:
                     hist["last"] = dt_util.utcnow().isoformat()
                 if seek >= SEEK_MIN:
                     await self._seek(player, seek - SEEK_BACK)
+                elif rewind:
+                    await self._seek(player, 0, replacing=before)
             # Remember what was started where (by a scan, the card page or the service), so that
             # "continue the same card" only resumes media this card really started on this speaker.
             self.store.data["last_tag"] = tag or None
@@ -714,11 +720,28 @@ class StoryBox:
             now_iso=dt_util.utcnow().isoformat(),
         )
 
-    async def _seek(self, player: str, position: float) -> None:
+    async def _queue_item_id(self, player: str) -> str | None:
+        """Id of the queue item the speaker is on (Music Assistant), or None."""
+        if not self.hass.services.has_service("music_assistant", "get_queue"):
+            return None
+        try:
+            resp = await self.hass.services.async_call(
+                "music_assistant", "get_queue", {"entity_id": player}, blocking=True, return_response=True
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("get_queue failed: %s", err)
+            return None
+        item = ((resp or {}).get(player) or {}).get("current_item") or {}
+        return item.get("queue_item_id")
+
+    async def _seek(self, player: str, position: float, *, replacing: str | None = None) -> None:
+        """Jump to a place once the new media plays. With replacing, also wait until the speaker has left that queue item."""
         waited = 0.0
         while waited < SEEK_WAIT:
             state = self.hass.states.get(player)
-            if state is not None and state.state == STATE_PLAYING:
+            if state is not None and state.state == STATE_PLAYING and (
+                replacing is None or await self._queue_item_id(player) != replacing
+            ):
                 break
             await asyncio.sleep(0.25)
             waited += 0.25
