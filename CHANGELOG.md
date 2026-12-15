@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.2
+
+Fixed
+- **Holding play/pause really starts a story from the beginning.** Music Assistant remembers how far into an
+  audiobook or podcast episode it got and continued from there, so a held button started the book again but in the
+  middle (for a single audiobook with chapters, never from chapter 1). The box now takes the speaker back to 0 once
+  the new queue plays. It waits for the new queue first, so the jump is not lost on the old one. Music is unchanged.
+
 ## 2.3.1
 
 Fixed
